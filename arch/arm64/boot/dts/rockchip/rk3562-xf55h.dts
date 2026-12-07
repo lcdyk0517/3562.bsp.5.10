@@ -998,10 +998,9 @@
 &sai1 {
 	status = "okay";
 	pinctrl-names = "default";
-	pinctrl-0 = <&i2s1m0_lrck
-	&i2s1m0_sclk
-	&i2s1m0_sdi0
-	&i2s1m0_sdo0>;
+	pinctrl-0 = <&i2s1m1_lrck
+	&i2s1m1_sclk
+	&i2s1m1_sdo0>;
 };
 
 &saradc0 {

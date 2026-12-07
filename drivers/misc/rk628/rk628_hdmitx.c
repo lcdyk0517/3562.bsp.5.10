@@ -13,6 +13,7 @@
 #include <linux/extcon.h>
 #include <linux/extcon-provider.h>
 #include <linux/hdmi.h>
+#include <linux/init.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -568,11 +569,25 @@ static int rk628_hdmi_setup(struct rk628_hdmi *hdmi,
 	return 0;
 }
 
+/* HDMI mode is selected at boot: rk628_hdmi=1 */
+static bool rk628_force_hdmi;
+
+static int __init rk628_force_hdmi_setup(char *str)
+{
+	rk628_force_hdmi = true;
+	return 1;
+}
+__setup("rk628_hdmi=", rk628_force_hdmi_setup);
+
 static enum drm_connector_status
 rk628_hdmi_connector_detect(struct drm_connector *connector, bool force)
 {
 	struct rk628_hdmi *hdmi = connector_to_hdmi(connector);
 	int status;
+
+	/* HPD may be unwired; HDMI mode is requested via cmdline */
+	if (rk628_force_hdmi)
+		return connector_status_connected;
 
 	status = hdmi_readb(hdmi, HDMI_STATUS) & HOTPLUG_STATUS;
 
@@ -588,14 +603,67 @@ rk628_hdmi_connector_detect(struct drm_connector *connector, bool force)
 static int rk628_hdmi_connector_get_modes(struct drm_connector *connector)
 {
 	struct rk628_hdmi *hdmi = connector_to_hdmi(connector);
+
 	struct drm_display_info *info = &connector->display_info;
 	struct edid *edid = NULL;
 	int ret = 0;
 
+	/* HDMI mode: force-connected, advertise selectable modes. */
+	if (rk628_force_hdmi) {
+		static const struct {
+			int clock, hd, hs, he, ht, vd, vs, ve, vt, flags;
+		} force_modes[] = {
+			{148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125,
+			 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC},
+			{ 74250, 1280, 1390, 1430, 1650,  720,  725,  730,  750,
+			 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC},
+			{ 27000,  720,  736,  798,  858,  480,  489,  495,  525,
+			 DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC},
+			{ 25175,  640,  656,  752,  800,  480,  490,  492,  525,
+			 DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC},
+			{108000, 1280, 1328, 1440, 1800,  960,  963,  967, 1000,
+			 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC},
+			{162000, 1600, 1664, 1856, 2160, 1200, 1201, 1204, 1250,
+			 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC},
+		};
+		int i, count = 0;
+
+		/* The board keeps HPD unwired; advertise HDMI sink audio so the
+		 * rk628 audio codec does not reject hw_params with -ENODEV. */
+		hdmi->hdmi_data.sink_is_hdmi = true;
+		hdmi->hdmi_data.sink_has_audio = true;
+
+		for (i = 0; i < ARRAY_SIZE(force_modes); i++) {
+			struct drm_display_mode *m = drm_mode_create(connector->dev);
+
+			if (!m)
+				continue;
+			m->clock = force_modes[i].clock;
+			m->hdisplay = force_modes[i].hd;
+			m->hsync_start = force_modes[i].hs;
+			m->hsync_end = force_modes[i].he;
+			m->htotal = force_modes[i].ht;
+			m->vdisplay = force_modes[i].vd;
+			m->vsync_start = force_modes[i].vs;
+			m->vsync_end = force_modes[i].ve;
+			m->vtotal = force_modes[i].vt;
+			m->flags = force_modes[i].flags;
+			m->type = DRM_MODE_TYPE_DRIVER;
+			if (i == 0)
+				m->type |= DRM_MODE_TYPE_PREFERRED;
+			drm_mode_set_name(m);
+			drm_mode_probed_add(connector, m);
+			count++;
+		}
+		return count;
+	}
+
+
 	if (!hdmi->ddc)
 		return 0;
 
-	if ((hdmi_readb(hdmi, HDMI_STATUS) & HOTPLUG_STATUS))
+	if ((hdmi_readb(hdmi, HDMI_STATUS) & HOTPLUG_STATUS) ||
+	    rk628_force_hdmi)
 		edid = drm_get_edid(connector, hdmi->ddc);
 
 	if (edid) {

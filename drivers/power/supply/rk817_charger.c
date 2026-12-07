@@ -320,6 +320,7 @@ struct rk817_charger {
 	u8 ac_in;
 	u8 usb_in;
 	u8 otg_in;
+	u8 otg_irqs_disabled;
 	u8 dc_in;
 	u8 prop_status;
 
@@ -872,8 +873,15 @@ static void rk817_charge_set_otg_state(struct rk817_charger *charge, int state)
 					return;
 				}
 			}
-			disable_irq(charge->plugin_irq);
-			disable_irq(charge->plugout_irq);
+			/* otg_in is a software flag and can be set without the
+			 * power path ever running; only mask the plug IRQs when
+			 * they are actually enabled, else enable_irq() later
+			 * warns "Unbalanced enable". */
+			if (!charge->otg_irqs_disabled) {
+				disable_irq(charge->plugin_irq);
+				disable_irq(charge->plugout_irq);
+				charge->otg_irqs_disabled = 1;
+			}
 			DBG("enable otg5v\n");
 		}
 		break;
@@ -890,8 +898,11 @@ static void rk817_charge_set_otg_state(struct rk817_charger *charge, int state)
 					return;
 				}
 			}
-			enable_irq(charge->plugin_irq);
-			enable_irq(charge->plugout_irq);
+			if (charge->otg_irqs_disabled) {
+				enable_irq(charge->plugin_irq);
+				enable_irq(charge->plugout_irq);
+				charge->otg_irqs_disabled = 0;
+			}
 			DBG("disable otg5v\n");
 		}
 		break;
@@ -1868,8 +1879,11 @@ static void rk817_charger_shutdown(struct platform_device *dev)
 
 	rk817_charge_set_otg_state(charge, USB_OTG_POWER_OFF);
 	rk817_charge_boost_disable(charge);
-	disable_irq(charge->plugin_irq);
-	disable_irq(charge->plugout_irq);
+	if (!charge->otg_irqs_disabled) {
+		disable_irq(charge->plugin_irq);
+		disable_irq(charge->plugout_irq);
+		charge->otg_irqs_disabled = 1;
+	}
 
 	cancel_delayed_work_sync(&charge->usb_work);
 	cancel_delayed_work_sync(&charge->dc_work);
