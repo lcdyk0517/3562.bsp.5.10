@@ -7,8 +7,10 @@
  *
  * 功能一览:
  *   - 摇杆:   4 轴 IIO 通道 (LX/LY/RX/RY), 静息自动校准 + 每轴死区
- *   - 扳机:   模拟轴 ABS_Z/ABS_RZ 与数字键 BTN_TL2/BTN_TR2 双路上报 (可选,
- *             全 GPIO 扳机的机型如 NGP45HT 可省略)
+ *   - 扳机:   模拟轴 ABS_Z/ABS_RZ 与数字键 BTN_TL2/BTN_TR2 双路上报.
+ *             ADC 扳机机型上报真实线性值; 全 GPIO 扳机的机型 (NGP45HT)
+ *             没有 l2-abs/r2-abs 通道, 驱动自动把同码 GPIO 键伪装成
+ *             0/32767 两态轴, 保持与 ADC 扳机机型相同的轴布局.
  *   - ADC 键: 电阻梯分压按键 (可选, 子节点定义)
  *   - GPIO 键: IRQ + 消抖, 每键一个子节点 (odroidgo3 风格)
  *   - 轴变换: 左/右摇杆 XY 交换, 单轴反转
@@ -172,8 +174,13 @@ struct rk3562_joystick {
 	/* 数字 BTN_TL2/BTN_TR2 锁存状态 (模拟值上的迟滞,
 	 * 使 L2/R2 同时以轴 + 按键两种形式上报) */
 	bool trig_btn_pressed[NUM_TRIG_CHANS];
+	/* 数字扳机伪装模拟轴: 没有 ADC 扳机通道但存在同码 GPIO 键
+	 * (BTN_TL2/BTN_TR2) 时, 仍注册 ABS_Z/ABS_RZ.
+	 * 按下报 TRIG_MAX, 松开报 TRIG_MIN, 让期望模拟扳机的软件可用. */
+	bool trig_emu[NUM_TRIG_CHANS];
 	/* 线性扳机上报开关: 关 = 只报数字 BTN_TL2/BTN_TR2,
-	 * 不上报 ABS_Z/ABS_RZ 线性轴 (sysfs 可运行时切换) */
+	 * 不上报 ABS_Z/ABS_RZ 线性轴 (sysfs 可运行时切换;
+	 * 对伪装轴同样生效, 关闭后伪装轴固定报 0) */
 	bool linear_triggers;
 
 	/* ---- 轴变换 ---- */
@@ -467,7 +474,7 @@ static void rk3562_gpio_work_func(struct work_struct *work)
 	struct rk3562_gpio_btn *btn =
 		container_of(work, struct rk3562_gpio_btn, work.work);
 	struct rk3562_joystick *joy = btn->joy;
-	int val;
+	int val, i;
 
 	val = gpiod_get_value_cansleep(btn->gpiod);
 	if (val < 0) {
@@ -475,6 +482,17 @@ static void rk3562_gpio_work_func(struct work_struct *work)
 				    "GPIO read failed for btn %u: %d\n",
 				    btn->code, val);
 		return;
+	}
+
+	/* 伪装的数字扳机: 先报模拟轴再报数字键, 与轮询机型
+	 * (rk3562_poll_triggers) 的事件顺序保持一致 */
+	for (i = 0; i < NUM_TRIG_CHANS; i++) {
+		if (!joy->trig_emu[i] || btn->code != trig_btn_codes[i])
+			continue;
+
+		input_report_abs(joy->input, trig_abs_codes[i],
+				 (val && joy->linear_triggers) ?
+				 TRIG_MAX : TRIG_MIN);
 	}
 
 	input_report_key(joy->input, rk3562_swap_code(joy, btn->code), val);
@@ -785,10 +803,10 @@ static ssize_t linear_triggers_store(struct device *dev,
 
 	joy->linear_triggers = val;
 
-	/* 关闭时把线性轴归零, 避免停留在按下状态 */
+	/* 关闭时把线性轴归零, 避免停留在按下状态 (含伪装轴) */
 	if (!val) {
 		for (i = 0; i < NUM_TRIG_CHANS; i++)
-			if (joy->trig_chans[i])
+			if (joy->trig_chans[i] || joy->trig_emu[i])
 				input_report_abs(joy->input, trig_abs_codes[i],
 						 TRIG_MIN);
 		input_sync(joy->input);
@@ -1558,6 +1576,32 @@ static int rk3562_setup_gpio_buttons(struct rk3562_joystick *joy,
 }
 
 /**
+ * rk3562_detect_emu_triggers() - 检测数字扳机伪装模拟轴的机型.
+ * @joy: 驱动上下文
+ *
+ * 某扳机没有 ADC 通道 (trig_chans[i] == NULL) 但 GPIO 按键里存在同码
+ * BTN_TL2/BTN_TR2 时, 置 trig_emu[i]: 仍注册 ABS_Z/ABS_RZ, 由 GPIO
+ * 边沿事件报 0/TRIG_MAX 两态值. 全 GPIO 扳机机型 (NGP45HT) 因此与
+ * ADC 扳机机型 (RG52 Mini) 有相同的轴布局.
+ */
+static void rk3562_detect_emu_triggers(struct rk3562_joystick *joy)
+{
+	int i, b;
+
+	for (i = 0; i < NUM_TRIG_CHANS; i++) {
+		if (joy->trig_chans[i])
+			continue;
+
+		for (b = 0; b < joy->num_gpio_btns; b++) {
+			if (joy->gpio_btns[b].code == trig_btn_codes[i]) {
+				joy->trig_emu[i] = true;
+				break;
+			}
+		}
+	}
+}
+
+/**
  * rk3562_find_swap_buttons() - 定位 swap_start_home 功能需要的四个键.
  * @joy: 驱动上下文
  *
@@ -1669,9 +1713,10 @@ static int rk3562_input_setup(struct rk3562_joystick *joy, u32 poll_interval)
 				     AXIS_MIN, AXIS_MAX, 16, 128);
 
 	/* 扳机轴 (校准后无需大的 fuzz/flat).
-	 * 模拟扳机通道缺失 (数字 GPIO 扳机) 时跳过. */
+	 * 没有 ADC 通道但存在同码 GPIO 键 (trig_emu) 时也注册,
+	 * 把数字扳机伪装成 0/32767 两态线性轴. */
 	for (i = 0; i < NUM_TRIG_CHANS; i++) {
-		if (!joy->trig_chans[i])
+		if (!joy->trig_chans[i] && !joy->trig_emu[i])
 			continue;
 
 		input_set_abs_params(input, trig_abs_codes[i],
@@ -1832,12 +1877,15 @@ static int rk3562_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* 6. 定位 Start/Select <-> HOME/BACK 交换需要的键 */
+	/* 6. GPIO 扳机 -> 模拟轴伪装 (必须在按键解析之后, 注册之前) */
+	rk3562_detect_emu_triggers(joy);
+
+	/* 7. 定位 Start/Select <-> HOME/BACK 交换需要的键 */
 	rk3562_find_swap_buttons(joy);
 
-	/* 7. 振动马达 — 已在第 2.5 步尽早初始化, 无需重复 */
+	/* 8. 振动马达 — 已在第 2.5 步尽早初始化, 无需重复 */
 
-	/* 8. 输入设备注册 */
+	/* 9. 输入设备注册 */
 	ret = rk3562_input_setup(joy, poll_interval);
 	if (ret)
 		return ret;
@@ -1845,7 +1893,8 @@ static int rk3562_probe(struct platform_device *pdev)
 	dev_info(dev, "RK3562 joystick registered (%d GPIOs, poll %u ms, debounce %u ms, rumble %s, analog-triggers %s)\n",
 		 joy->num_gpio_btns, poll_interval, joy->debounce_ms,
 		 (joy->rumble_gpio || joy->rumble_r_gpio) ? "yes" : "no",
-		 joy->trig_chans[0] ? "yes" : "no");
+		 joy->trig_chans[0] ? "yes" :
+		 joy->trig_emu[0] ? "emulated" : "no");
 
 	if (joy->inv_x || joy->inv_y || joy->inv_rx || joy->inv_ry)
 		dev_info(dev, "Per-axis inversion: x %s y %s rx %s ry %s\n",
