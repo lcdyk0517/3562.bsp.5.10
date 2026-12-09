@@ -12,6 +12,7 @@
 #include <linux/component.h>
 #include <linux/debugfs.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
@@ -244,6 +245,13 @@ struct debugfs_entries {
 #endif /* CONFIG_DEBUG_FS */
 
 struct dw_mipi_dsi {
+	/*
+	 * Minimum time between powering the link off and on again, from
+	 * "rockchip,min-link-off-ms" in the DSI node; 0 = no minimum.
+	 * off_ts is the boottime of the last power-off, 0 = never.
+	 */
+	ktime_t off_ts;
+	unsigned int min_off_ms;
 	struct drm_bridge bridge;
 	struct drm_connector connector;
 	struct drm_encoder *encoder;
@@ -878,6 +886,30 @@ static void dw_mipi_dsi_clear_err(struct dw_mipi_dsi *dsi)
 	dsi_write(dsi, DSI_INT_MSK1, 0);
 }
 
+/*
+ * Minimum time between powering the link off and on again. A quick off/on of
+ * a DSI panel - about 40 ms, e.g. an fbdev blank and unblank, or a modeset
+ * right after a disable - can leave it black with the backlight on until the
+ * next sleep/wake: on the RG52 Mini, measured at 28-41 ms off -> black,
+ * 147 ms and more -> picture. Neither the CRU reset of the D-PHY nor the DSI
+ * host APB reset helps, while this wait does, even with the VOP still cycled
+ * in 41 ms: what needs the time is the analog part of the D-PHY (LDO, PLL,
+ * bandgap) or the panel. The wait sits before the host reset, the PHY
+ * power-on and the panel prepare, so all of them stay off long enough.
+ *
+ * Boards ask for it with "rockchip,min-link-off-ms" in their DSI node (the
+ * RG52 Mini needs 500 ms, which leaves margin for the dArkOS panel-kick that
+ * cures revision A with about 0.24 s); without the property nothing changes.
+ * min_link_off_ms overrides the device tree value for every board.
+ *
+ * Boottime, so that time spent in system suspend counts as off time and a
+ * resume never waits.
+ */
+static unsigned int min_link_off_ms;
+module_param(min_link_off_ms, uint, 0644);
+MODULE_PARM_DESC(min_link_off_ms,
+		 "minimum DSI off time before re-enable in ms, 0 = use the device tree value");
+
 static void dw_mipi_dsi_post_disable(struct dw_mipi_dsi *dsi, struct drm_crtc_state *new_crtc_state)
 {
 	const struct dw_mipi_dsi_phy_ops *phy_ops = dsi->plat_data->phy_ops;
@@ -891,6 +923,7 @@ static void dw_mipi_dsi_post_disable(struct dw_mipi_dsi *dsi, struct drm_crtc_st
 	dsi_write(dsi, DSI_PWR_UP, RESET);
 	dsi_write(dsi, DSI_PHY_RSTZ, PHY_RSTZ);
 	pm_runtime_put(dsi->dev);
+	dsi->off_ts = ktime_get_boottime();
 
 psr_out:
 	if (dsi->slave)
@@ -1002,6 +1035,16 @@ static void dw_mipi_dsi_pre_enable(struct dw_mipi_dsi *dsi, struct drm_crtc_stat
 
 	if (old_crtc_state && old_crtc_state->self_refresh_active)
 		goto phy_get_lane_rate;
+
+	if (dsi->min_off_ms && dsi->off_ts) {
+		s64 ms = ktime_ms_delta(ktime_get_boottime(), dsi->off_ts);
+
+		if (ms >= 0 && ms < dsi->min_off_ms) {
+			dev_info(dsi->dev, "link off %lld ms, waiting %lld ms more\n",
+				 ms, (s64)dsi->min_off_ms - ms);
+			msleep(dsi->min_off_ms - ms);
+		}
+	}
 
 	if (dsi->apb_rst) {
 		reset_control_assert(dsi->apb_rst);
@@ -1290,6 +1333,11 @@ __dw_mipi_dsi_probe(struct platform_device *pdev,
 
 	dsi->dev = dev;
 	dsi->plat_data = plat_data;
+
+	dsi->min_off_ms = min_link_off_ms;
+	if (!dsi->min_off_ms)
+		of_property_read_u32(dev->of_node, "rockchip,min-link-off-ms",
+				     &dsi->min_off_ms);
 
 	if (!plat_data->phy_ops->init || !plat_data->phy_ops->get_lane_mbps ||
 	    !plat_data->phy_ops->get_timing) {
