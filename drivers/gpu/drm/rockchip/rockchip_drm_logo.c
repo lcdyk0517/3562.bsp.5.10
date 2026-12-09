@@ -4,6 +4,7 @@
  * Author: Sandy Huang <hjc@rock-chips.com>
  */
 #include <linux/memblock.h>
+#include <linux/fb.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/clk.h>
@@ -187,6 +188,14 @@ rockchip_drm_free_reserved_area(phys_addr_t start, phys_addr_t end, int poison, 
 	return pages;
 }
 
+/* the image the bootloader decoded from logo,kernel, for the console to draw */
+static struct fb_bootlogo console_logo;
+
+struct fb_bootlogo *fb_get_bootlogo(void)
+{
+	return console_logo.data ? &console_logo : NULL;
+}
+
 void rockchip_free_loader_memory(struct drm_device *drm)
 {
 	struct rockchip_drm_private *private = drm->dev_private;
@@ -209,6 +218,7 @@ void rockchip_free_loader_memory(struct drm_device *drm)
 					-1, "drm_logo");
 	kfree(logo);
 	private->logo = NULL;
+	console_logo.data = NULL;
 	private->loader_protect = false;
 }
 
@@ -319,6 +329,52 @@ err_free_logo:
 	kfree(logo);
 
 	return ret;
+}
+
+/*
+ * The image the bootloader decoded from logo,kernel stays in the reserved
+ * memory until the console has drawn it. Committing it as a plane, as was
+ * done before, needed the bootloader's mode to be one of the connector's,
+ * and a mismatch cost the connector.
+ */
+void rockchip_drm_prepare_console_logo(struct drm_device *drm_dev)
+{
+	struct rockchip_drm_private *private = drm_dev->dev_private;
+	struct device_node *root, *route;
+	bool found = false;
+	u32 offset, width, height, bpp;
+
+	if (init_loader_memory(drm_dev)) {
+		dev_warn(drm_dev->dev, "failed to parse loader memory\n");
+		return;
+	}
+
+	root = of_get_child_by_name(drm_dev->dev->of_node, "route");
+	for_each_child_of_node(root, route) {
+		if (!of_device_is_available(route))
+			continue;
+		if (of_property_read_u32(route, "logo,width", &width) ||
+		    of_property_read_u32(route, "logo,height", &height) ||
+		    of_property_read_u32(route, "logo,offset", &offset) ||
+		    of_property_read_u32(route, "logo,bpp", &bpp))
+			continue;
+		/* one 32 bit word per pixel, as the console framebuffer has */
+		if (bpp != 32 || !width || !height ||
+		    (u64)offset + (u64)width * height * 4 > private->logo->size)
+			continue;
+		console_logo.data = private->logo->kvaddr + offset;
+		console_logo.width = width;
+		console_logo.height = height;
+		found = true;
+		break;
+	}
+	of_node_put(root);
+
+	if (found)
+		dev_info(drm_dev->dev, "bootloader image %ux%u for the console\n",
+			 width, height);
+	else
+		rockchip_free_loader_memory(drm_dev);
 }
 
 static struct drm_framebuffer *

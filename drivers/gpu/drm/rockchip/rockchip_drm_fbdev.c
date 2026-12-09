@@ -13,6 +13,7 @@
 #include "rockchip_drm_gem.h"
 #include "rockchip_drm_fb.h"
 #include "rockchip_drm_fbdev.h"
+#include "rockchip_drm_logo.h"
 
 #define PREFERRED_BPP		32
 
@@ -134,6 +135,8 @@ int rockchip_drm_fbdev_init(struct drm_device *dev)
 	}
 
 	ret = drm_fb_helper_initial_config(helper, PREFERRED_BPP);
+	/* the console has drawn the bootloader's image by now, if there was one */
+	rockchip_free_loader_memory(dev);
 	if (ret < 0) {
 		DRM_DEV_ERROR(dev->dev,
 			      "Failed to set initial hw config - %d.\n",

@@ -611,6 +611,16 @@ extern int remove_conflicting_framebuffers(struct apertures_struct *a,
 					   const char *name, bool primary);
 extern int fb_prepare_logo(struct fb_info *fb_info, int rotate);
 extern int fb_show_logo(struct fb_info *fb_info, int rotate);
+
+/*
+ * Image the bootloader left in memory for the console to draw: 32 bpp
+ * pixels, width * height of them, no padding between the rows.
+ */
+struct fb_bootlogo {
+	const void *data;
+	u32 width, height;
+};
+extern struct fb_bootlogo *fb_get_bootlogo(void);
 extern char* fb_get_buffer_offset(struct fb_info *info, struct fb_pixmap *buf, u32 size);
 extern void fb_pad_unaligned_buffer(u8 *dst, u32 d_pitch, u8 *src, u32 idx,
 				u32 height, u32 shift_high, u32 shift_low, u32 mod);

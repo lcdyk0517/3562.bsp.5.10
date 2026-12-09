@@ -573,6 +573,85 @@ static int do_fbcon_takeover(int show_logo)
 	return err;
 }
 
+/*
+ * An image handed over by the bootloader is drawn scaled to the largest
+ * size that keeps its aspect ratio, centred. The bootloader has rotated it
+ * for this console already, so it is fitted to the framebuffer as it is and
+ * only the height the console sees differs on a rotated console.
+ */
+static unsigned int fb_bootlogo_rect(struct fb_info *info,
+				     const struct fb_bootlogo *logo,
+				     bool rotated, unsigned int rect[4])
+{
+	unsigned int xres = info->var.xres, yres = info->var.yres;
+	unsigned int w, h;
+
+	if ((u64)logo->height * xres <= (u64)logo->width * yres) {
+		w = xres;
+		h = (u64)logo->height * xres / logo->width;
+	} else {
+		w = (u64)logo->width * yres / logo->height;
+		h = yres;
+	}
+	rect[0] = (xres - w) / 2;
+	rect[1] = (yres - h) / 2;
+	rect[2] = w;
+	rect[3] = h;
+
+	/* the margin above the image plus the image, as the console counts rows */
+	if (rotated)
+		return (xres - w) / 2 + w;
+	else
+		return (yres - h) / 2 + h;
+}
+
+/* blend two 0x00RRGGBB pixels, f in 256ths */
+static u32 fb_bootlogo_mix(u32 a, u32 b, u32 f)
+{
+	u32 rb = ((a & 0x00ff00ff) * (256 - f) + (b & 0x00ff00ff) * f + 0x00800080) >> 8;
+	u32 g = ((a & 0x0000ff00) * (256 - f) + (b & 0x0000ff00) * f + 0x00008000) >> 8;
+
+	return (rb & 0x00ff00ff) | (g & 0x0000ff00);
+}
+
+/* bilinear, the middle of each destination pixel, in 16.16 for speed */
+static void fb_bootlogo_draw(struct fb_info *info,
+			     const struct fb_bootlogo *logo, bool rotated)
+{
+	unsigned int rect[4], x, y, sx, sy, fx, fy;
+	unsigned int xmax = logo->width - 1, ymax = logo->height - 1;
+	unsigned int xpos, xstep, ypos, ystep, pos;
+	const u32 *src = logo->data, *row0, *row1;
+	u32 *dst;
+
+	fb_bootlogo_rect(info, logo, rotated, rect);
+	xstep = (logo->width << 16) / rect[2];
+	ystep = (logo->height << 16) / rect[3];
+	/* every position is half a pixel before the image, so 32768 is carried
+	 * along to keep it unsigned */
+	ypos = ystep / 2;
+
+	for (y = 0; y < rect[3]; y++, ypos += ystep) {
+		pos = ypos > 32768 ? min(ypos - 32768, ymax << 16) : 0;
+		sy = pos >> 16;
+		fy = (pos >> 8) & 0xff;
+		row0 = src + sy * logo->width;
+		row1 = src + min(sy + 1, ymax) * logo->width;
+		dst = (u32 *)(info->screen_base +
+			      (rect[1] + y) * info->fix.line_length) + rect[0];
+		xpos = xstep / 2;
+		for (x = 0; x < rect[2]; x++, xpos += xstep) {
+			pos = xpos > 32768 ? min(xpos - 32768, xmax << 16) : 0;
+			sx = pos >> 16;
+			fx = (pos >> 8) & 0xff;
+			*dst++ = fb_bootlogo_mix(fb_bootlogo_mix(row0[sx],
+								 row0[min(sx + 1, xmax)], fx),
+						 fb_bootlogo_mix(row1[sx],
+								 row1[min(sx + 1, xmax)], fx), fy);
+		}
+	}
+}
+
 #ifdef MODULE
 static void fbcon_prepare_logo(struct vc_data *vc, struct fb_info *info,
 			       int cols, int rows, int new_cols, int new_rows)
@@ -587,6 +666,8 @@ static void fbcon_prepare_logo(struct vc_data *vc, struct fb_info *info,
 	struct fbcon_ops *ops = info->fbcon_par;
 	int cnt, erase = vc->vc_video_erase_char, step;
 	unsigned short *save = NULL, *r, *q;
+	struct fb_bootlogo *bootlogo;
+	unsigned int rect[4];
 	int logo_height;
 
 	if (info->fbops->owner) {
@@ -601,7 +682,14 @@ static void fbcon_prepare_logo(struct vc_data *vc, struct fb_info *info,
 	if (fb_get_color_depth(&info->var, &info->fix) == 1)
 		erase &= ~0x400;
 	logo_height = fb_prepare_logo(info, ops->rotate);
+	bootlogo = fb_get_bootlogo();
+	if (!logo_height && bootlogo)
+		logo_height = fb_bootlogo_rect(info, bootlogo, ops->rotate & 1, rect);
 	logo_lines = DIV_ROUND_UP(logo_height, vc->vc_font.height);
+	/* the image is scaled to fit, so a font that does not divide the
+	 * screen height must not make it too large to show */
+	if (bootlogo && logo_lines > vc->vc_bottom)
+		logo_lines = vc->vc_bottom;
 	q = (unsigned short *) (vc->vc_origin +
 				vc->vc_size_row * rows);
 	step = logo_lines * cols;
@@ -1052,6 +1140,14 @@ static void fbcon_init(struct vc_data *vc, int init)
 	if (vc != svc || logo_shown == FBCON_LOGO_DONTSHOW ||
 	    (info->fix.type == FB_TYPE_TEXT))
 		logo = 0;
+
+	/* the screen is already showing the bootloader's logo, so the image it
+	 * left for the kernel is shown on quiet boots too */
+	if (!logo && vc == svc && info->fix.type != FB_TYPE_TEXT &&
+	    info->var.bits_per_pixel == 32 && fb_get_bootlogo()) {
+		logo_shown = FBCON_LOGO_CANSHOW;
+		logo = 1;
+	}
 
 	if (var_to_display(p, &info->var, info))
 		return;
@@ -2205,10 +2301,14 @@ static int fbcon_switch(struct vc_data *vc)
 	fbcon_clear_margins(vc, 0);
 
 	if (logo_shown == FBCON_LOGO_DRAW) {
+		struct fb_bootlogo *bootlogo = fb_get_bootlogo();
 
 		logo_shown = fg_console;
 		/* This is protected above by initmem_freed */
-		fb_show_logo(info, ops->rotate);
+		if (bootlogo)
+			fb_bootlogo_draw(info, bootlogo, ops->rotate & 1);
+		else
+			fb_show_logo(info, ops->rotate);
 		update_region(vc,
 			      vc->vc_origin + vc->vc_size_row * vc->vc_top,
 			      vc->vc_size_row * (vc->vc_bottom -

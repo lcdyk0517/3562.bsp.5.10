@@ -706,6 +706,14 @@ int fb_show_logo(struct fb_info *info, int rotate) { return 0; }
 EXPORT_SYMBOL(fb_prepare_logo);
 EXPORT_SYMBOL(fb_show_logo);
 
+/* A display driver that gets an image from the bootloader answers this
+ * until the console has drawn it. */
+struct fb_bootlogo __weak *fb_get_bootlogo(void)
+{
+	return NULL;
+}
+EXPORT_SYMBOL(fb_get_bootlogo);
+
 static void *fb_seq_start(struct seq_file *m, loff_t *pos)
 {
 	mutex_lock(&registration_lock);
