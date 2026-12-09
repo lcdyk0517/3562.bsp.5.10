@@ -1853,10 +1853,42 @@ static void rockchip_drm_error_event_fini(struct drm_device *drm_dev)
 	device_remove_file(drm_dev->dev, &dev_attr_error_event);
 }
 
+/*
+ * Some panels ignore the first enable: it comes down on top of what the
+ * bootloader left running, and the RG52 Mini then shows nothing but its
+ * backlight until the display is switched off and on again. A board says so
+ * with "rockchip,boot-panel-kick-ms": once the console is up, its display is
+ * suspended for that long and resumed, the display's part of a
+ * suspend/resume, which is what cures such a panel by hand. The console's
+ * framebuffer is left as it is, so its logo survives.
+ */
+static void rockchip_drm_boot_panel_kick(struct drm_device *drm_dev, u32 off_ms)
+{
+	struct drm_atomic_state *state;
+	int ret;
+
+	DRM_DEV_INFO(drm_dev->dev, "switching the display off for %u ms and on again\n",
+		     off_ms);
+
+	state = drm_atomic_helper_suspend(drm_dev);
+	if (IS_ERR(state)) {
+		DRM_DEV_ERROR(drm_dev->dev, "failed to suspend the display: %ld\n",
+			      PTR_ERR(state));
+		return;
+	}
+
+	msleep(off_ms);
+
+	ret = drm_atomic_helper_resume(drm_dev, state);
+	if (ret)
+		DRM_DEV_ERROR(drm_dev->dev, "failed to resume the display: %d\n", ret);
+}
+
 static int rockchip_drm_bind(struct device *dev)
 {
 	struct drm_device *drm_dev;
 	struct rockchip_drm_private *private;
+	u32 off_ms;
 	int ret;
 
 	drm_dev = drm_dev_alloc(&rockchip_drm_driver, dev);
@@ -1948,6 +1980,10 @@ static int rockchip_drm_bind(struct device *dev)
 		goto err_kms_helper_poll_fini;
 
 	rockchip_drm_error_event_init(drm_dev);
+
+	if (!of_property_read_u32(dev->of_node, "rockchip,boot-panel-kick-ms", &off_ms) &&
+	    off_ms)
+		rockchip_drm_boot_panel_kick(drm_dev, off_ms);
 
 	return 0;
 err_kms_helper_poll_fini:

@@ -898,8 +898,8 @@ static void dw_mipi_dsi_clear_err(struct dw_mipi_dsi *dsi)
  * power-on and the panel prepare, so all of them stay off long enough.
  *
  * Boards ask for it with "rockchip,min-link-off-ms" in their DSI node (the
- * RG52 Mini needs 500 ms, which leaves margin for the dArkOS panel-kick that
- * cures revision A with about 0.24 s); without the property nothing changes.
+ * RG52 Mini uses 250 ms; 500 ms was its first value and only cost time);
+ * without the property nothing changes.
  * min_link_off_ms overrides the device tree value for every board.
  *
  * Boottime, so that time spent in system suspend counts as off time and a

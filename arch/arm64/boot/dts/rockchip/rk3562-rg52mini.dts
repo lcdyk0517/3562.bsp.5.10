@@ -426,6 +426,11 @@
 
 &display_subsystem {
 	status = "okay";
+
+	/* The first enable over the bootloader's display leaves this panel
+	 * black until the display is switched off and on again; the DSI link
+	 * is also kept off for its minimum, see rockchip,min-link-off-ms. */
+	rockchip,boot-panel-kick-ms = <250>;
 };
 
 &dmc {
@@ -435,7 +440,8 @@
 
 &dsi {
 	status = "okay";
-	rockchip,min-link-off-ms = <500>;
+	/* 250 ms is enough on this unit after a normal disable; it was 500 ms. */
+	rockchip,min-link-off-ms = <250>;
 	
 	dsi_panel: panel@0 {
 		status = "okay";
@@ -814,7 +820,7 @@
 			sleep_enter_current = <300>;
 			sleep_exit_current = <300>;
 			sleep_filter_current = <100>;
-			power_off_thresd = <3500>;
+			power_off_thresd = <2800>;
 			zero_algorithm_vol = <3850>;
 			max_soc_offset = <60>;
 			monitor_sec = <5>;
